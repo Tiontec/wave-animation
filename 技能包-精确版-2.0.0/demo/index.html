@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澄影 · 网页版波浪（精确移植）</title>
+<style>
+html,body{margin:0;height:100%;background:#0e0e10;display:flex;align-items:center;justify-content:center;font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#ddd}
+#wrap{display:flex;flex-direction:column;align-items:center;gap:12px}
+canvas{width:412px;height:916px;border-radius:28px;box-shadow:0 12px 40px #0009;background:#000;cursor:pointer}
+button{padding:8px 24px;border:0;border-radius:999px;background:#6750a4;color:#fff;font-size:15px;cursor:pointer}
+#hint{font-size:13px;color:#aaa;min-height:18px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <button id="go">切换</button>
+  <div id="hint"></div>
+</div>
+<script src="../src/wave-exact-shaders.js"></script>
+<script src="../src/wave-exact.js"></script>
+<script src="../src/pages-apk.js"></script>
+<script src="demo-exact.js"></script>
+</body>
+</html>

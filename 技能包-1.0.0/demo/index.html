@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澄影 · 网页版波浪演示</title>
+<style>
+html,body{margin:0;height:100%;background:#111;display:flex;align-items:center;justify-content:center;font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#ddd}
+#wrap{display:flex;flex-direction:column;align-items:center;gap:14px}
+canvas{width:360px;height:760px;border-radius:28px;box-shadow:0 12px 40px #0009;background:#000}
+button{padding:10px 28px;border:0;border-radius:999px;background:#6d4aff;color:#fff;font-size:16px;cursor:pointer}
+button:disabled{background:#555}
+#hint{font-size:13px;color:#aaa;min-height:18px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="720" height="1520"></canvas>
+  <button id="go">⇄ 切换到酒馆</button>
+  <div id="hint"></div>
+</div>
+<script src="../src/wave-web.js"></script>
+<script src="demo-app.js"></script>
+</body>
+</html>

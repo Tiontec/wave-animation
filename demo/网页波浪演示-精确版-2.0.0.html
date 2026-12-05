@@ -1,0 +1,794 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澄影 · 网页版波浪（精确移植）</title>
+<style>
+html,body{margin:0;height:100%;background:#0e0e10;display:flex;align-items:center;justify-content:center;font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#ddd}
+#wrap{display:flex;flex-direction:column;align-items:center;gap:12px}
+canvas{width:412px;height:916px;border-radius:28px;box-shadow:0 12px 40px #0009;background:#000;cursor:pointer}
+button{padding:8px 24px;border:0;border-radius:999px;background:#6750a4;color:#fff;font-size:15px;cursor:pointer}
+#hint{font-size:13px;color:#aaa;min-height:18px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <button id="go">切换</button>
+  <div id="hint"></div>
+</div>
+<script>
+/* 原版着色器（与安卓 assets/shaders 逐字相同，由构建脚本嵌入） */
+var WAVE_SHADERS = {
+ "lens": "// Portions derived from Libraries.dev Distortion waves (https://github.com/Jakubantalik/Libraries.dev), MIT, Copyright (c) 2026 Jakub Antalik. See THIRD_PARTY_NOTICES.md.\n//\n// One side of the transition through the swell (waveLens), with its\n// progressive blur (waveBlurMask) stacked in: the side's sharp snapshot, then a\n// copy blurred by 7pt and one blurred by the style's full radius, each covering\n// the one below where the blur this point should have runs past it.\n//\n// side: +1 the content the wave leaves behind it (visible ahead of the front),\n//       -1 the content it reveals (visible behind the front).\n//\n// Content rises once as the swell passes and settles back. Gravity is the\n// anticipation before that: everything falls toward the source, more the nearer\n// it is. Chromatic aberration follows from the same displacement: the colours\n// part along the way a pixel has been moved, in proportion to how far, over five\n// samples across the spectrum.\n\n#version 460 core\n\n#include <flutter/runtime_effect.glsl>\n\nprecision highp float;\n\nuniform vec2 uSize;\nuniform vec4 uFront;   // originX, originY, spine, radius\nuniform vec4 uShape;   // squash, time, swell, tilt\nuniform vec4 uMotion;  // energy, gravity, ring, hold\nuniform vec4 uLens;    // amplitude, lensWidth, aberration, side\nuniform vec4 uBlur;    // blur, blurAhead, blurBehind, launched\nuniform sampler2D uSharp;\nuniform sampler2D uNear;\nuniform sampler2D uFar;\n\nout vec4 fragColor;\n\n#define WAVE_RING uMotion.z\n#define WAVE_HOLD uMotion.w\n#include \"distortion_wave_field.glsl\"\n\n// The radius of the first blurred copy; the second has the style's full radius.\nconst float nearBlur = 7.0;\n\nfloat ease(float a, float b, float x) {\n  float t = clamp((x - a) / max(b - a, 1e-3), 0.0, 1.0);\n  return t * t * (3.0 - 2.0 * t);\n}\n\n// The side, sharp and with its blurred copies over it, at x.\nvec4 layerAt(vec2 x, float near, float far) {\n  vec2 uv = clamp(x, vec2(0.5), uSize - 0.5) / uSize;\n  vec4 c = texture(uSharp, uv);\n  if (near > 0.0) {\n    vec4 a = texture(uNear, uv) * near;\n    c = a + c * (1.0 - a.a);\n  }\n  if (far > 0.0) {\n    vec4 b = texture(uFar, uv) * far;\n    c = b + c * (1.0 - b.a);\n  }\n  return c;\n}\n\nvoid main() {\n  vec2 p = FlutterFragCoord().xy;\n  vec2 n;\n  vec2 q;\n  vec2 raw;\n  float g;\n  float d = fieldAt(p, n, q, raw, g);\n  float energy = uMotion.x;\n  float gravity = uMotion.y;\n  float side = uLens.w;\n\n  // Ahead of the zone the outgoing side covers the incoming one completely, so\n  // the incoming side has nothing to draw there. Before the launch the incoming\n  // side is not drawn at all.\n  float cover = 1.0;\n  if (side > 0.0) {\n    if (uBlur.w > 0.5) cover = smoothstep(-coverZone, coverZone, d);\n    if (cover <= 0.0) {\n      fragColor = vec4(0.0);\n      return;\n    }\n  } else if (d > coverZone + 6.0) {\n    fragColor = vec4(0.0);\n    return;\n  }\n\n  // Steeper ahead, where it compresses what it is about to reach; long behind.\n  float u = d / (uLens.y * (d > 0.0 ? 0.85 : 1.5));\n  float lift = exp(-u * u);\n  float r = max(length(raw), 1.0);\n\n  // Gravity moves the whole screen, but far from the source it only slides\n  // content along: it bends it near the source, so only there does it count\n  // as distortion.\n  float held = heldAt(p);\n  vec2 swollen = n * energy * uLens.x * lift * held;\n  vec2 inward = raw / r;\n  vec2 s = p - swollen + inward * gravity * exp(-r / 900.0) * held;\n  vec2 split = (swollen - inward * gravity * exp(-r / 240.0) * held) * uLens.z;\n\n  // The blur the layer has where the middle sample lands: gathering ahead of\n  // the front, peaking on it, clearing slowly behind it.\n  float near = 0.0;\n  float far = 0.0;\n  if (energy > 0.0 && uBlur.x > 0.0) {\n    vec2 sn;\n    vec2 sq;\n    vec2 sraw;\n    float sg;\n    float ds = fieldAt(s, sn, sq, sraw, sg);\n    float su = ds / (ds > 0.0 ? uBlur.y : uBlur.z);\n    float radius = energy * uBlur.x * exp(-su * su) * heldAt(s);\n    near = ease(0.0, nearBlur, radius);\n    far = ease(nearBlur, uBlur.x, radius);\n  }\n\n  // Under a quarter of a point the colours can't be seen apart.\n  if (dot(split, split) < 0.0625) {\n    fragColor = layerAt(s, near, far) * cover;\n    return;\n  }\n\n  vec4 c0 = layerAt(s - split, near, far);\n  vec4 c1 = layerAt(s - split * 0.5, near, far);\n  vec4 c2 = layerAt(s, near, far);\n  vec4 c3 = layerAt(s + split * 0.5, near, far);\n  vec4 c4 = layerAt(s + split, near, far);\n  vec3 rgb = c0.rgb * vec3(0.571, 0.0, 0.0) + c1.rgb * vec3(0.343, 0.206, 0.0)\n    + c2.rgb * vec3(0.086, 0.588, 0.086) + c3.rgb * vec3(0.0, 0.206, 0.343)\n    + c4.rgb * vec3(0.0, 0.0, 0.571);\n  float a = (c0.a + c1.a + c2.a + c3.a + c4.a) / 5.0;\n  fragColor = vec4(rgb, a) * cover;\n}\n",
+ "band": "// Portions derived from Libraries.dev Distortion waves (https://github.com/Jakubantalik/Libraries.dev), MIT, Copyright (c) 2026 Jakub Antalik. See THIRD_PARTY_NOTICES.md.\n//\n// The wave's colour (waveBand), drawn over both sides, in two parts.\n//\n// The band rides the front: the palette flowing along it, a fringe ahead, one\n// behind, a glow between them. Every edge of it is wide and feathered.\n//\n// The rim is what the band leaves on the view's edges: colour clinging to them\n// after the middle has cleared, uneven lumps drifting round, with a hairline on\n// the glass, until two later fronts wipe them away.\n//\n// The palette is OKLab, up to eight colours plus the two fringes, mixed so\n// neighbours never pass through grey.\n\n#version 460 core\n\n#include <flutter/runtime_effect.glsl>\n\nprecision highp float;\n\nuniform vec2 uSize;\nuniform vec4 uFront;   // originX, originY, spine, radius\nuniform vec4 uShape;   // squash, time, swell, tilt\nuniform vec4 uGlow;    // glow, rim, clearRadius, hairClearRadius\nuniform vec4 uKind;    // ring, hold, lead, tail\nuniform vec4 uRimA;    // strength, rimWidth, rimSoftness, cornerRadius\nuniform vec4 uRimB;    // unevenness, pulse, hairlineWidth, hairlineOpacity\nuniform vec4 uRimC;    // hairlineWhite, palette count, -, -\nuniform vec4 uP0;\nuniform vec4 uP1;\nuniform vec4 uP2;\nuniform vec4 uP3;\nuniform vec4 uP4;\nuniform vec4 uP5;\nuniform vec4 uP6;\nuniform vec4 uP7;\nuniform vec4 uAhead;\nuniform vec4 uBehind;\n// The rim's lumps: centre along the perimeter, length, depth (WaveRim).\nuniform vec4 uL0;\nuniform vec4 uL1;\nuniform vec4 uL2;\nuniform vec4 uL3;\nuniform vec4 uL4;\nuniform vec4 uL5;\nuniform vec4 uL6;\n\nout vec4 fragColor;\n\n#define WAVE_RING uKind.x\n#define WAVE_HOLD uKind.y\n#include \"distortion_wave_field.glsl\"\n\nfloat sq(float x) {\n  return x * x;\n}\n\nvec3 oklabToSRGB(vec3 c) {\n  float l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;\n  float m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;\n  float s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;\n  l = l * l * l;\n  m = m * m * m;\n  s = s * s * s;\n  vec3 lin = clamp(vec3(\n    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,\n    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,\n    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s\n  ), 0.0, 1.0);\n  return mix(12.92 * lin, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), lin));\n}\n\n// Signed distance to a rect with continuous corners, as a phone's screen has:\n// the curve starts 1.53 radii from the corner and passes where a circular\n// corner of that radius would at 45 degrees.\nfloat continuousRectSDF(vec2 p, vec2 halfSize, float radius) {\n  float a = min(radius * 1.528665, min(halfSize.x, halfSize.y));\n  vec2 q = abs(p) - (halfSize - a);\n  if (q.x <= 0.0 || q.y <= 0.0) {\n    return max(abs(p.x) - halfSize.x, abs(p.y) - halfSize.y);\n  }\n  const float n = 3.26;\n  vec2 u = q / a;\n  float norm = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);\n  vec2 g = pow(u / max(norm, 1e-4), vec2(n - 1.0));\n  return (norm - 1.0) * a / max(length(g), 1e-3);\n}\n\n// Where a point is along the view's rounded-rect edge: clockwise from the top\n// centre, through the corner arcs, pt. .y is the whole perimeter.\nvec2 perimeterAt(vec2 p, vec2 halfSize, float r) {\n  float ex = max(halfSize.x - r, 0.0);\n  float ey = max(halfSize.y - r, 0.0);\n  float arc = 0.5 * wavePi * r;\n  float P = 4.0 * (ex + ey + arc);\n  float ax = abs(p.x);\n  float ay = abs(p.y);\n  if (ax > ex && ay > ey) {\n    vec2 v = p - vec2(p.x >= 0.0 ? ex : -ex, p.y >= 0.0 ? ey : -ey);\n    float a;\n    float base;\n    if (p.x >= 0.0 && p.y < 0.0) {\n      a = atan(v.x, -v.y);\n      base = ex;\n    } else if (p.x >= 0.0) {\n      a = atan(v.y, v.x);\n      base = ex + arc + 2.0 * ey;\n    } else if (p.y >= 0.0) {\n      a = atan(-v.x, v.y);\n      base = 3.0 * ex + 2.0 * arc + 2.0 * ey;\n    } else {\n      a = atan(-v.y, -v.x);\n      base = 3.0 * ex + 3.0 * arc + 4.0 * ey;\n    }\n    return vec2(base + r * clamp(a, 0.0, 0.5 * wavePi), P);\n  }\n  bool side = ax > ex ? true : (ay > ey ? false : (halfSize.x - ax) < (halfSize.y - ay));\n  if (side) {\n    return vec2(p.x >= 0.0 ? ex + arc + (p.y + ey) : 3.0 * ex + 3.0 * arc + 2.0 * ey + (ey - p.y), P);\n  }\n  return vec2(p.y < 0.0 ? (p.x >= 0.0 ? p.x : P + p.x) : ex + 2.0 * arc + 2.0 * ey + (ex - p.x), P);\n}\n\nfloat lumpAt(float s, float P, vec4 lump) {\n  float ds = s - lump.x;\n  ds -= P * floor(ds / P + 0.5);\n  return lump.z * exp(-sq(ds / lump.y));\n}\n\n// How thick the colour on the edges is at s along the perimeter, as a share of\n// rimWidth: averages 1, about a tenth of that at its thinnest, almost three\n// times at its thickest.\nfloat rimThickness(float s, float P) {\n  float t = 0.08 + lumpAt(s, P, uL0) + lumpAt(s, P, uL1) + lumpAt(s, P, uL2) + lumpAt(s, P, uL3)\n    + lumpAt(s, P, uL4) + lumpAt(s, P, uL5) + lumpAt(s, P, uL6);\n  return t / 1.0498;\n}\n\n// Interleaved gradient noise: enough to hide banding, not enough to see.\nfloat dither(vec2 p) {\n  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5;\n}\n\nvec3 paletteColor(float k) {\n  if (k < 0.5) return uP0.xyz;\n  if (k < 1.5) return uP1.xyz;\n  if (k < 2.5) return uP2.xyz;\n  if (k < 3.5) return uP3.xyz;\n  if (k < 4.5) return uP4.xyz;\n  if (k < 5.5) return uP5.xyz;\n  if (k < 6.5) return uP6.xyz;\n  return uP7.xyz;\n}\n\n// One colour from the ring of palette colours.\nvec3 paletteAt(float u) {\n  float count = uRimC.y;\n  float x = fract(u) * count;\n  float i = min(floor(x), count - 1.0);\n  float j = mod(i + 1.0, count);\n  float m = fract(x);\n  m = m * m * (3.0 - 2.0 * m);\n  return mix(paletteColor(i), paletteColor(j), m);\n}\n\nvoid main() {\n  vec2 p = FlutterFragCoord().xy;\n  float glow = uGlow.x;\n  float rim = uGlow.y;\n  float lead = uKind.z;\n  float tail = uKind.w;\n  float strength = uRimA.x;\n  float rimWidth = uRimA.y;\n  float rimSoftness = uRimA.z;\n  float cornerRadius = uRimA.w;\n  float unevenness = uRimB.x;\n  float pulse = uRimB.y;\n  float hairWidth = uRimB.z;\n  float hairOpacity = uRimB.w;\n  float hairWhite = uRimC.x;\n\n  vec2 c = p - uSize * 0.5;\n  float edgeDistance = continuousRectSDF(c, uSize * 0.5, cornerRadius);\n  float inset = max(-edgeDistance, 0.0);\n  // Past the rounded edge (the view's corners) there is no glass for the rim\n  // and the hairline: they stop at it, antialiased over 0.75pt.\n  float inside = 1.0 - smoothstep(0.0, 0.75, edgeDistance);\n  // Further in than this, even the thickest lump has faded to nothing, and the\n  // hairline is far behind.\n  bool nearEdge = rim > 0.0 && inside > 0.0\n    && inset < max(rimWidth * 2.2 * (1.0 + 1.9 * unevenness), hairWidth * 0.5 + 0.75);\n  // Once the front's colour has gone, only the edges are left to draw.\n  if (glow <= 0.0 && !nearEdge) {\n    fragColor = vec4(0.0);\n    return;\n  }\n\n  vec2 n;\n  vec2 q;\n  vec2 raw;\n  float g;\n  float d = fieldAt(p, n, q, raw, g);\n  float time = uShape.y;\n\n  // The tail swells and thins along the front, and is lighter in the middle of\n  // the screen, which it clears first.\n  bool ring = WAVE_RING > 0.5;\n  float turn = atan(q.y, q.x);\n  float along = q.x * 0.0068;\n  float lobes = ring\n    ? 0.5 + 0.5 * sin(2.0 * turn + time * 1.4) * cos(turn - time * 0.7 + 1.2)\n    : 0.5 + 0.5 * sin(along * 1.3 + time * 1.4) * cos(along * 0.6 - time * 0.7 + 1.2);\n  float bandA = 0.0;\n  if (glow > 0.0 && d < lead) {\n    if (d >= 0.0) {\n      float k = 1.0 - d / lead;\n      bandA = k * k * k * (k * (k * 6.0 - 15.0) + 10.0);\n    } else {\n      bandA = pow(1.0 - clamp(-d / (tail * mix(0.6, 1.3, lobes)), 0.0, 1.0), 2.3);\n    }\n    bandA *= glow * strength * mix(0.6, 1.0, exp(-inset / 140.0)) * heldAt(p);\n  }\n\n  // Around the view: normalised, so the long sides get their share of colour.\n  float around = atan(c.y / uSize.y, c.x / uSize.x);\n  float rimA = 0.0;\n  float hairA = 0.0;\n  float shimmer = 0.5;\n  if (nearEdge) {\n    vec2 edge = perimeterAt(c, uSize * 0.5, cornerRadius);\n    float thickness = 1.0;\n    if (unevenness > 0.0) {\n      thickness = max(1.0 + (rimThickness(edge.x, edge.y) - 1.0) * unevenness, 0.04);\n    }\n    float hug = exp(-sq(inset / (rimWidth * thickness)));\n    float reached = 1.0 - smoothstep(-lead * 0.7, lead * 0.5, d);\n    float kept = smoothstep(-rimSoftness, rimSoftness, d + (uFront.w - uGlow.z) / g);\n    // Two soft swells of brightness running round the edge.\n    shimmer = 0.5 + 0.5 * sin(time * 3.4 - edge.x / edge.y * 4.0 * wavePi);\n    rimA = hug * reached * kept * rim * mix(1.0, 0.7 + 0.3 * shimmer, pulse) * inside;\n\n    // A hairline right on the glass: brightest where the lumps are and where\n    // the light runs. Wiped by a front of its own, later and slower.\n    if (hairWidth > 0.0) {\n      float line = 1.0 - smoothstep(hairWidth * 0.5, hairWidth * 0.5 + 0.75, inset);\n      float hairKept = smoothstep(-rimSoftness, rimSoftness, d + (uFront.w - uGlow.w) / g);\n      hairA = line * reached * hairKept * rim * hairOpacity\n        * mix(0.5, 1.0, smoothstep(0.1, 1.5, thickness))\n        * mix(1.0, 0.55 + 0.45 * shimmer, pulse) * inside;\n    }\n  }\n\n  float a = 1.0 - (1.0 - bandA) * (1.0 - rimA);\n  float total = 1.0 - (1.0 - a) * (1.0 - hairA);\n  if (total <= 0.0005) {\n    fragColor = vec4(0.0);\n    return;\n  }\n\n  // Round a ring, the palette goes once round with it.\n  float flow = 0.62 + (ring ? turn / (2.0 * wavePi) : along * 0.2) + time * 0.13 + d * 0.0015\n    + (ring ? 0.0 : 0.05 * sin(q.y * 0.009 + time));\n  vec3 lab = paletteAt(flow);\n  lab = mix(lab, uAhead.xyz, 0.5 * exp(-sq((d - 30.0) / 50.0)));\n  lab = mix(lab, uBehind.xyz, 0.5 * exp(-sq((d + 84.0) / 72.0)));\n  lab.yz *= 1.22;\n  lab = mix(lab, vec3(0.99, 0.0, 0.0), 0.7 * exp(-sq((d + 8.0) / 26.0)));\n\n  // Once around the view: `around` jumps by a full turn, which fract() hides.\n  vec3 rimLab = paletteAt(around / (2.0 * wavePi) + time * (0.12 + 0.25 * pulse) + inset * 0.0012);\n  rimLab.yz *= 1.1;\n  lab = mix(lab, rimLab, rimA / (rimA + bandA + 1e-4));\n\n  // The hairline over the glow: the edge's own colour, whitening where the\n  // light passes.\n  vec3 rgb = oklabToSRGB(lab);\n  if (hairA > 0.0) {\n    vec3 hair = mix(oklabToSRGB(rimLab), vec3(1.0), hairWhite * (0.5 + 0.5 * shimmer));\n    rgb = (rgb * a * (1.0 - hairA) + hair * hairA) / total;\n  }\n\n  float noise = dither(p) * 2.0 / 255.0;\n  fragColor = vec4(clamp(rgb * total + noise, 0.0, 1.0), clamp(total + noise, 0.0, 1.0));\n}\n",
+ "field": "// Portions derived from Libraries.dev Distortion waves (https://github.com/Jakubantalik/Libraries.dev), MIT, Copyright (c) 2026 Jakub Antalik. See THIRD_PARTY_NOTICES.md.\n//\n// The one field both wave shaders read (DistortionWaveShaders.metal, fieldAt):\n// a signed distance to the wave's front, from which the swell, the blur and the\n// colour all follow, so none of them can drift apart.\n//\n//   d > 0  the wave has not got here yet\n//   d = 0  the front\n//   d < 0  the wave has passed\n//\n// The front starts as the source's own outline (a pill) and opens into an arc:\n// the pill's spine shrinks to nothing while its radius grows. Touched\n// off-centre, the wave's frame is turned (tilt). A ring has no spine and no\n// squash, and what varies along an arc with x varies along a ring with the\n// angle. Positions are logical pixels, y down, as SwiftUI's points.\n//\n// The including shader declares, before including this file:\n//   uniform vec4 uFront;  // originX, originY, spine, radius\n//   uniform vec4 uShape;  // squash, time, swell, tilt\n// and defines WAVE_RING and WAVE_HOLD (1 / 0 for a ring; the held radius).\n\n#ifndef DISTORTION_WAVE_FIELD_GLSL_\n#define DISTORTION_WAVE_FIELD_GLSL_\n\n// Half the zone over which the two screens crossfade, pt (WaveFront.coverZone).\nconst float coverZone = 60.0;\nconst float wavePi = 3.14159265;\n\n// How much of the wave acts at this point: 0 on a held source, 1 well clear of it.\nfloat heldAt(vec2 p) {\n  float hold = WAVE_HOLD;\n  if (hold <= 0.0) return 1.0;\n  return smoothstep(hold * 0.9, hold * 1.8, length(p - uFront.xy));\n}\n\n// The signed distance to the front at p. n points away from the source on\n// screen; q is p in the wave's frame, raw on screen, both from the origin; g is\n// how fast the raw distance grows, which d has been divided by.\nfloat fieldAt(vec2 p, out vec2 n, out vec2 q, out vec2 raw, out float g) {\n  raw = p - uFront.xy;\n  float cs = cos(uShape.w);\n  float sn = sin(uShape.w);\n  q = vec2(cs * raw.x + sn * raw.y, -sn * raw.x + cs * raw.y);\n  float spine = uFront.z;\n  float radius = uFront.w;\n  float squash = uShape.x;\n  float time = uShape.y;\n  float swell = uShape.z;\n\n  // A narrower x metric bows the front: wider than a circle would be, it\n  // would otherwise cross a phone screen as a nearly flat line.\n  float mx = q.x * squash;\n  vec2 v = vec2(max(abs(mx) - spine, 0.0), q.y);\n  float l = max(length(v), 1e-3);\n  vec2 grad = vec2(v.x * sign(q.x) * squash, v.y) / l;\n  g = max(length(grad), 1e-3);\n\n  // A slow bend along the front, so the wave never looks drawn with a compass.\n  float bend;\n  if (WAVE_RING > 0.5) {\n    float a = atan(q.y, q.x);\n    bend = 0.62 * sin(2.0 * a + time * 1.1) + 0.38 * sin(3.0 * a - time * 1.5 + 1.7);\n  } else {\n    float s = mx * 0.0058;\n    bend = 0.62 * sin(s + time * 1.1) + 0.38 * sin(s * 2.1 - time * 1.5 + 1.7);\n  }\n\n  vec2 m = grad / g;\n  n = vec2(cs * m.x - sn * m.y, sn * m.x + cs * m.y);\n  return (l - radius) / g + swell * bend;\n}\n\n#endif\n"
+};
+
+</script>
+<script>
+/* 澄影 · 网页版波浪（精确移植）
+ * 逐行移植自演示 APK 的 WaveMath.java 与 WaveRenderer.java：
+ * 时间线、波前、粒子、凸起边缘、OKLab 调色板、两遍模糊、透镜 / 色带 / 点 的绘制顺序与 uniform。
+ * 着色器使用原文件（见 wave-exact-shaders.js）。
+ */
+(function (global) {
+  'use strict';
+
+  var M = {
+    ANTICIPATION: 0.5, TRAVEL: 2.28, LAUNCH_GAP: 0, LINGER: -0.35, RIM_FADE: 3.03, RETURN_SPEED: 1.45,
+    PULL: 24, INHALE: 56, GATHER_GLOW: 0.33, GATHER_DOTS: 1, AMPLITUDE: 34, LENS_WIDTH: 150, ABERRATION: 0.35,
+    SWELL: 22, BLUR: 18, BLUR_AHEAD: 90, BLUR_BEHIND: 240, LEAD: 130, TAIL: 300, STRENGTH: 0.92,
+    RIM_WIDTH: 14, RIM_UNEVENNESS: 1, RIM_STRENGTH: 0.82, RIM_SOFTNESS: 343, CORNER_RADIUS: 62, RIM_PULSE: 0.6,
+    HAIRLINE_WIDTH: 1.5, HAIRLINE_OPACITY: 0.9, HAIRLINE_WHITE: 0.95, HAIRLINE_LINGER: 0.47, HAIRLINE_FADE: 3,
+    PARTICLE_COUNT: 64, PARTICLE_SIZE: 1.8, PARTICLE_LIFE: 2.19, NEAR_BLUR: 7, COVER_ZONE: 60, ARC_SQUASH: 1.4,
+    RELEASE: 0.22, GATHERED_GLOW_CAP: 0.5, OVERSHOOT: 100, SETTLE_START: 0.2, SETTLE_END: 0.55, RIM_COUNT: 7
+  };
+
+  function duration() {
+    return M.ANTICIPATION + Math.max(
+      Math.max(M.TRAVEL * 0.6, M.LINGER + M.RIM_FADE),
+      Math.max(M.LINGER + M.HAIRLINE_LINGER + M.HAIRLINE_FADE, M.PARTICLE_LIFE));
+  }
+  function forwardDuration() { return duration(); }
+  function reverseDuration() { return duration() / M.RETURN_SPEED; }
+  function smooth(a, b, x) {
+    var t = (x - a) / (b - a);
+    t = Math.max(0, Math.min(1, t));
+    return t * t * (3 - 2 * t);
+  }
+  function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+  function hash(i, a, b) {
+    var x = Math.sin(i * a + b) * 43758.5453;
+    return x - Math.floor(x);
+  }
+  function bezier(x1, y1, x2, y2) {
+    function bs(s, a, b) { var r = 1 - s; return 3 * r * r * s * a + 3 * r * s * s * b + s * s * s; }
+    return function (x) {
+      if (x <= 0) return 0;
+      if (x >= 1) return 1;
+      var low = 0, high = 1;
+      for (var i = 0; i < 24; i++) {
+        var s = (low + high) / 2;
+        if (bs(s, x1, x2) < x) low = s; else high = s;
+      }
+      return bs((low + high) / 2, y1, y2);
+    };
+  }
+  var EASING = bezier(0.22, 1, 0.36, 1);
+  var RIM_EASING = bezier(0.42, 0, 0.58, 1);
+
+  // ---------- 波前（WaveMath.WaveFront.of） ----------
+  function waveFront(progress, src, sizeW, sizeH) {
+    var dur = duration();
+    var t = clamp01(progress) * dur;
+    var sinceLaunch = t - M.ANTICIPATION;
+    var gathered = smooth(0, Math.max(M.ANTICIPATION, 0.001), t);
+    var x = clamp01(sinceLaunch / M.TRAVEL);
+    var moved = EASING(x);
+    var fullSquash = M.ARC_SQUASH;
+    var sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+    var startRadius = Math.min(sw, sh) / 2;
+    var length = sw;
+    var startSpine = Math.max(0, length / 2 - startRadius);
+    var cx = sx + sw / 2, cy = sy + sh / 2;
+    var opening = smooth(0, 0.45, moved);
+    var reach = 0;
+    var corners = [[0, 0], [sizeW, 0], [0, sizeH], [sizeW, sizeH]];
+    for (var i = 0; i < corners.length; i++) {
+      var dx = corners[i][0] - cx, dy = corners[i][1] - cy;
+      reach = Math.max(reach, Math.hypot(dx * fullSquash, dy));
+    }
+    var crossed = reach + (M.SWELL + M.COVER_ZONE) * fullSquash;
+    var settling = 1 - smooth(M.SETTLE_START, M.SETTLE_END, x);
+    var launchRadius = startRadius + Math.max(M.LAUNCH_GAP, 0);
+    var radius = sinceLaunch < 0
+      ? launchRadius + M.INHALE * (1 - gathered)
+      : launchRadius + (crossed + M.OVERSHOOT - launchRadius) * moved;
+    var gatheredGlow = Math.min(M.GATHERED_GLOW_CAP * Math.max(M.GATHER_GLOW, 0), 1.0);
+    var clearStart = startRadius - M.RIM_SOFTNESS;
+    var clearEnd = reach + (M.RIM_SOFTNESS + M.SWELL) * fullSquash;
+    var falling = Math.min(t / Math.max(M.ANTICIPATION, 0.001), 1.0);
+    return {
+      ox: cx, oy: cy, tilt: 0.0,
+      spine: startSpine * (1 - opening),
+      radius: radius, moved: moved,
+      squash: 1 + (fullSquash - 1) * smooth(0, 0.5, moved),
+      time: t,
+      energy: smooth(0, 0.05, x) * settling,
+      swell: M.SWELL * smooth(0, 0.3, moved),
+      gravity: M.PULL * gathered * (1 - smooth(0, M.RELEASE, sinceLaunch)),
+      glow: sinceLaunch < 0
+        ? gatheredGlow * gathered
+        : (gatheredGlow + (1 - gatheredGlow) * smooth(0, 0.07, x)) * settling,
+      clearRadius: clearStart + (clearEnd - clearStart) * RIM_EASING((sinceLaunch - M.LINGER) / Math.max(M.RIM_FADE, 0.01)),
+      hairClearRadius: clearStart + (clearEnd - clearStart) * RIM_EASING((sinceLaunch - M.LINGER - M.HAIRLINE_LINGER) / Math.max(M.HAIRLINE_FADE, 0.01)),
+      rim: M.RIM_STRENGTH * smooth(0, 0.1, x) * (1 - smooth(0.9, 1, t / dur)),
+      fallen: falling * falling,
+      sparkle: smooth(0, Math.max(M.ANTICIPATION, 0.001) * 0.35, t),
+      flying: Math.max(sinceLaunch, 0),
+      launched: sinceLaunch > 0,
+      hasCleared: radius > crossed,
+      srcW: sw, srcH: sh, hold: 0
+    };
+  }
+
+  // ---------- 凸起边缘（WaveMath.rimLumps） ----------
+  function rimLumps(out, time, sizeW, sizeH, cornerRadius, pulse) {
+    var ex = Math.max(sizeW / 2 - cornerRadius, 0);
+    var ey = Math.max(sizeH / 2 - cornerRadius, 0);
+    var perimeter = 4 * (ex + ey + 0.5 * Math.PI * cornerRadius);
+    for (var i = 0; i < M.RIM_COUNT; i++) {
+      var fi = i;
+      var a = hash(fi, 12.9898, 1.3);
+      var b = hash(fi, 78.233, 4.1);
+      var c = hash(fi, 39.425, 2.7);
+      var breath = (0.25 + 0.3 * pulse) * Math.sin(time * (1.1 + 1.2 * a) * (1 + pulse) + fi * 2.4);
+      out[i * 3] = perimeter * (fi + 0.35 * a) / M.RIM_COUNT + time * (-22 + 44 * b) * (1 + 2 * pulse);
+      out[i * 3 + 1] = perimeter / M.RIM_COUNT * (0.2 + 0.25 * c);
+      out[i * 3 + 2] = (0.2 + 2.6 * b) * (1 + breath);
+    }
+  }
+
+  // ---------- 粒子（WaveMath.Particle） ----------
+  function scatter(i, step) { return (i * step) % 1; }
+  function hopAlong(time, hop, hopOffset) {
+    var hops = time / hop + hopOffset;
+    return hops - Math.floor(hops);
+  }
+  function makeParticle(idx) {
+    var i = idx + 1;
+    var small = scatter(i, 0.5497004779);
+    return {
+      index: i,
+      column: (scatter(i, 0.7548776662) * 2 - 1) * 0.92,
+      pace: 0.35 + 0.72 * Math.sqrt(scatter(i, 0.8191725134)),
+      drift: 15 + 50 * scatter(i, 0.6710436067),
+      sway: 3 + 11 * scatter(i, 0.4142135624),
+      swayRate: 2.5 + 3.5 * scatter(i, 0.7320508076),
+      twinkleRate: 8 + 12 * scatter(i, 0.2360679775),
+      phase: scatter(i, 0.6180339887) * 2 * Math.PI,
+      life: M.PARTICLE_LIFE * (0.4 + 0.6 * scatter(i, 0.6457513111)),
+      size: M.PARTICLE_SIZE * (0.55 + 0.45 * small * small),
+      brightness: 0.3 + 0.7 * scatter(i, 0.6055512755),
+      hop: 0.16 + 0.14 * scatter(i, 0.1231056256),
+      hopOffset: scatter(i, 0.4721359550),
+      spread: 1.0
+    };
+  }
+  function particleOpacity(p, f) {
+    var twinkle = 0.5 + 0.5 * Math.sin(f.time * p.twinkleRate + p.phase);
+    var glint = p.brightness * (0.7 + 0.3 * twinkle);
+    if (!f.launched) {
+      var along = hopAlong(f.time, p.hop, p.hopOffset);
+      var hopping = smooth(0, 0.25, along) * (1 - smooth(0.55, 1, along));
+      var ending = 1 - smooth(M.ANTICIPATION * 0.75, M.ANTICIPATION, f.time);
+      return f.sparkle * hopping * ending * glint * M.GATHER_DOTS;
+    }
+    var burning = 1 - smooth(p.life * 0.55, p.life, f.flying);
+    return burning * glint;
+  }
+  function particlePoint(p, f, src) {
+    if (!f.launched) {
+      var along = hopAlong(f.time, p.hop, p.hopOffset);
+      var count = Math.floor(f.time / p.hop + p.hopOffset);
+      var half = src[2] / 2, face = src[3] / 2;
+      var h1 = hash(p.index, count, 1), h2 = hash(p.index, count, 2);
+      var x = (h1 * 2 - 1) * (half + 24);
+      var nearest = 24 + 30;
+      var away = nearest + Math.max(150 - nearest, 0) * h2;
+      var corner = Math.min(src[2], src[3]) / 2;
+      var startX = src[0] + src[2] / 2 + x;
+      var startY = src[1] + face + away;
+      var targetX = src[0] + src[2] / 2 + Math.max(-half + corner, Math.min(x, half - corner));
+      var targetY = src[1] + face;
+      var dx = targetX - startX, dy = targetY - startY;
+      var len = Math.max(Math.hypot(dx, dy), 1);
+      var travelled = 30 * along * along;
+      return [startX + dx / len * travelled, startY + dy / len * travelled];
+    }
+    var start = Math.min(f.srcW, f.srcH) / 2;
+    var widening = 1 + 0.22 * f.moved * p.pace * p.spread;
+    var swaying = p.sway * Math.sin(p.swayRate * f.flying + p.phase) * Math.min(f.flying / 0.25, 1);
+    var xx = p.column * f.srcW / 2 * widening + swaying;
+    var height = (start + (f.radius - start) * p.pace * p.spread) * (1 - 0.3 * p.column * p.column)
+      + p.drift * f.flying * p.spread;
+    var cs = Math.cos(f.tilt), sn = Math.sin(f.tilt);
+    return [f.ox + cs * xx + sn * height, f.oy + sn * xx - cs * height];
+  }
+
+  // ---------- 调色板（OKLab，buildPalette） ----------
+  function lin(c) { return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+  function oklab(rgb) {
+    var lr = lin(rgb[0]), lg = lin(rgb[1]), lb = lin(rgb[2]);
+    var l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    var m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    var s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    return [
+      0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
+  }
+  function rgbToHsl(color) {
+    var r = ((color >> 16) & 0xFF) / 255, g = ((color >> 8) & 0xFF) / 255, b = (color & 0xFF) / 255;
+    var mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
+    var l = (mx + mn) / 2, s = 0, h = 0;
+    if (mx !== mn) {
+      var d = mx - mn;
+      s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+      if (mx === r) h = (g - b) / d + (g < b ? 6 : 0);
+      else if (mx === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+    }
+    return [h, s, l];
+  }
+  function hslToRgb(h, s, l) {
+    var c = (1 - Math.abs(2 * l - 1)) * s;
+    var x = c * (1 - Math.abs((h / 60) % 2 - 1));
+    var m = l - c / 2;
+    var r = 0, g = 0, b = 0;
+    if (h < 60) { r = c; g = x; }
+    else if (h < 120) { r = x; g = c; }
+    else if (h < 180) { g = c; b = x; }
+    else if (h < 240) { g = x; b = c; }
+    else if (h < 300) { r = x; b = c; }
+    else { r = c; b = x; }
+    return [r + m, g + m, b + m];
+  }
+  function tone(hue, shift, s, li) {
+    var h = (hue + shift) % 360;
+    if (h < 0) h += 360;
+    return hslToRgb(h, clamp01(s), clamp01(li));
+  }
+  function buildPalette() {
+    var primary = 0xFF6750A4;
+    var hsl = rgbToHsl(primary);
+    var sat = Math.max(0.28, Math.min(0.5, hsl[1] * 0.62));
+    var l = 0.7;
+    var cols = [
+      tone(hsl[0], -30, sat * 0.9, l + 0.06), tone(hsl[0], 14, sat, l - 0.04),
+      tone(hsl[0], -8, sat * 1.1, l - 0.08), tone(hsl[0], 32, sat * 0.85, l + 0.05),
+      tone(hsl[0], -18, sat, l), tone(hsl[0], 6, sat * 0.9, l + 0.08),
+      tone(hsl[0], 24, sat * 1.05, l - 0.03)
+    ];
+    var ahead = tone(hsl[0], -22, sat * 0.8, l + 0.12);
+    var behind = tone(hsl[0], 20, sat * 1.05, l - 0.12);
+    var packed = new Float32Array(41);
+    var base = 0;
+    for (var k = 0; k < 8; k++) {
+      var c = oklab(cols[k % cols.length]);
+      packed[base++] = c[0]; packed[base++] = c[1]; packed[base++] = c[2]; packed[base++] = 0;
+    }
+    var a = oklab(ahead), b = oklab(behind);
+    packed[base++] = a[0]; packed[base++] = a[1]; packed[base++] = a[2]; packed[base++] = 0;
+    packed[base++] = b[0]; packed[base++] = b[1]; packed[base++] = b[2]; packed[base++] = 0;
+    packed[base] = cols.length;
+    return packed;
+  }
+
+  // ---------- 渲染器（WaveRenderer，演示版参数） ----------
+  var S = 2;               // 像素倍率（演示版 S = 2）
+  var LW = 412;            // 逻辑宽（演示版 LW = 412）
+  var ES_HEADER = [
+    '#version 300 es', 'precision highp float;',
+    'uniform float uViewHpx;', 'uniform float uPixRatio;',
+    'vec2 FlutterFragCoord() {', '  return vec2(gl_FragCoord.x, uViewHpx - gl_FragCoord.y) / uPixRatio;', '}', ''
+  ].join('\n');
+  var VS_WAVE = '#version 300 es\nin vec2 aPos;\nvoid main(){ gl_Position = vec4(aPos,0.0,1.0); }\n';
+  var VS_PLAIN = '#version 300 es\nin vec2 aPos;\nout vec2 vUV;\nvoid main(){ vUV = vec2(aPos.x*0.5+0.5, 0.5 - aPos.y*0.5); gl_Position = vec4(aPos,0.0,1.0); }\n';
+  var FS_PLAIN = '#version 300 es\nprecision highp float;\nin vec2 vUV;\nuniform sampler2D uTex;\nuniform float uAlpha;\nout vec4 o;\nvoid main(){ vec4 c = texture(uTex, vUV); o = vec4(c.rgb, c.a * uAlpha); }\n';
+  var FS_BLUR = [
+    '#version 300 es', 'precision highp float;', 'in vec2 vUV;', 'uniform sampler2D uTex;',
+    'uniform vec2 uStep;', 'uniform float uW0;', 'uniform float uW1;', 'uniform float uW2;', 'uniform float uW3;', 'out vec4 o;',
+    'void main(){',
+    '  vec4 s0 = texture(uTex, vUV);',
+    '  vec3 a = s0.rgb * uW0;', '  float al = s0.a * uW0;',
+    '  vec4 s1 = texture(uTex, vUV + uStep); a += s1.rgb * uW1; al += s1.a * uW1;',
+    '  vec4 s2 = texture(uTex, vUV - uStep); a += s2.rgb * uW1; al += s2.a * uW1;',
+    '  vec4 s3 = texture(uTex, vUV + uStep*2.0); a += s3.rgb * uW2; al += s3.a * uW2;',
+    '  vec4 s4 = texture(uTex, vUV - uStep*2.0); a += s4.rgb * uW2; al += s4.a * uW2;',
+    '  vec4 s5 = texture(uTex, vUV + uStep*3.0); a += s5.rgb * uW3; al += s5.a * uW3;',
+    '  vec4 s6 = texture(uTex, vUV - uStep*3.0); a += s6.rgb * uW3; al += s6.a * uW3;',
+    '  o = vec4(a, al);', '}', ''].join('\n');
+  var VS_DOTS = [
+    '#version 300 es', 'in vec2 aPos;', 'in float aSize;', 'in float aAlpha;', 'out float vA;',
+    'uniform vec2 uRes;', 'uniform float uPR;',
+    'void main(){',
+    '  float x = aPos.x * uPR;', '  float y = aPos.y * uPR;',
+    '  gl_Position = vec4(x / uRes.x * 2.0 - 1.0, 1.0 - y / uRes.y * 2.0, 0.0, 1.0);',
+    '  gl_PointSize = max(aSize * uPR, 1.0);', '  vA = aAlpha;', '}', ''].join('\n');
+  var FS_DOTS = [
+    '#version 300 es', 'precision highp float;', 'in float vA;', 'out vec4 o;',
+    'void main(){ float d = length(gl_PointCoord - vec2(0.5)); o = vec4(1.0,1.0,1.0, vA * (1.0 - smoothstep(0.32, 0.5, d))); }', ''].join('\n');
+
+  function buildFrag(name, field) {
+    var src = WAVE_SHADERS[name];
+    var out = ES_HEADER;
+    src.split('\n').forEach(function (line) {
+      var t = line.trim();
+      if (t.indexOf('#version') === 0) return;
+      if (t.indexOf('#include <flutter/') === 0) return;
+      if (t.indexOf('#include') === 0) { out += field + '\n'; return; }
+      out += line + '\n';
+    });
+    return out;
+  }
+
+  function compile(gl, type, src, label) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(label + ' 着色器编译失败：' + gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+  function link(gl, vsSrc, fsSrc, label) {
+    var p = gl.createProgram();
+    gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vsSrc, label));
+    gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fsSrc, label));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(label + ' 链接失败：' + gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  /**
+   * 创建渲染器。
+   * @param canvas  显示画布（像素尺寸 = 逻辑宽 412 × pixRatio；演示用 824 × 1832，即 pixRatio = 2、LH = 916）
+   * @param pageWork  工作区页面的 canvas（尺寸 = canvas 尺寸）
+   * @param pageTavern 酒馆页面的 canvas（尺寸 = canvas 尺寸）
+   */
+  function WaveExact(canvas, pageWork, pageTavern) {
+    var gl = canvas.getContext('webgl2', { premultipliedAlpha: false, antialias: false, alpha: false });
+    if (!gl) throw new Error('当前浏览器不支持 WebGL2');
+    this.gl = gl;
+    this.canvas = canvas;
+    this.surfW = canvas.width;
+    this.surfH = canvas.height;
+    this.pixRatio = this.surfW / LW;
+    this.LH = this.surfH / this.pixRatio;
+    this.srcRect = [20, this.LH - 92, LW - 40, 58];
+    this.bw = Math.floor(LW);
+    this.bh = Math.max(1, Math.floor(this.LH));
+    this.BLUR_R = M.BLUR;   // 演示 APK 使用 WaveMath.BLUR 作为透镜模糊量
+    this.mode = 0;
+    this.waveActive = false;
+    this.waveSign = 1;
+    this.waveStartP = 0;
+    this.waveStartMs = 0;
+    this.particles = [];
+    for (var k = 0; k < M.PARTICLE_COUNT; k++) this.particles.push(makeParticle(k));
+    this.lumps = new Float32Array(M.RIM_COUNT * 3);
+    this.palette = buildPalette();
+
+    var field = WAVE_SHADERS.field;
+    this.progPlain = link(gl, VS_PLAIN, FS_PLAIN, 'plain');
+    this.progBlur = link(gl, VS_PLAIN, FS_BLUR, 'blur');
+    this.progDots = link(gl, VS_DOTS, FS_DOTS, 'dots');
+    this.progLens = link(gl, VS_WAVE, buildFrag('lens', field), 'lens');
+    this.progBand = link(gl, VS_WAVE, buildFrag('band', field), 'band');
+
+    this.quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    this.dotBuf = gl.createBuffer();
+
+    this.texSharp = [this._pageTex(pageWork), this._pageTex(pageTavern)];
+    this.texNear = []; this.fboNear = []; this.texFar = []; this.fboFar = [];
+    for (var i = 0; i < 2; i++) {
+      this.texNear[i] = this._newTex(this.bw, this.bh);
+      this.fboNear[i] = this._newFbo(this.texNear[i]);
+      this.texFar[i] = this._newTex(this.bw, this.bh);
+      this.fboFar[i] = this._newFbo(this.texFar[i]);
+    }
+    this.texTemp = this._newTex(this.bw, this.bh);
+    this.fboTemp = this._newFbo(this.texTemp);
+    this._blurPage(0);
+    this._blurPage(1);
+
+    var self = this;
+    requestAnimationFrame(function loop(now) { self._frame(now); requestAnimationFrame(loop); });
+  }
+
+  WaveExact.prototype._pageTex = function (cv) {
+    var gl = this.gl;
+    var t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv);
+    this._texParams();
+    return t;
+  };
+  WaveExact.prototype._newTex = function (w, h) {
+    var gl = this.gl;
+    var t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this._texParams();
+    return t;
+  };
+  WaveExact.prototype._texParams = function () {
+    var gl = this.gl;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  };
+  WaveExact.prototype._newFbo = function (tex) {
+    var gl = this.gl;
+    var f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return f;
+  };
+  WaveExact.prototype._drawQuad = function (prog) {
+    var gl = this.gl;
+    var al = gl.getAttribLocation(prog, 'aPos');
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
+    gl.enableVertexAttribArray(al);
+    gl.vertexAttribPointer(al, 2, gl.FLOAT, false, 8, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(al);
+  };
+  WaveExact.prototype._loc = function (p, n) { return this.gl.getUniformLocation(p, n); };
+
+  // 两遍模糊（blurPage / blurPass）：近层 σ=7、远层 σ=18
+  WaveExact.prototype._blurPass = function (srcTex, dstFbo, w, h, dx, dy, sigma) {
+    var gl = this.gl;
+    var step = Math.max(1, sigma * 0.6);
+    var wts = [0, 0, 0, 0], sum = 0;
+    for (var i = 0; i < 4; i++) {
+      wts[i] = Math.exp(-0.5 * Math.pow(i * step / sigma, 2));
+      sum += (i === 0 ? wts[i] : wts[i] * 2);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(this.progBlur);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.uniform1i(this._loc(this.progBlur, 'uTex'), 0);
+    gl.uniform2f(this._loc(this.progBlur, 'uStep'), dx * step / w, dy * step / h);
+    gl.uniform1f(this._loc(this.progBlur, 'uW0'), wts[0] / sum);
+    gl.uniform1f(this._loc(this.progBlur, 'uW1'), wts[1] / sum);
+    gl.uniform1f(this._loc(this.progBlur, 'uW2'), wts[2] / sum);
+    gl.uniform1f(this._loc(this.progBlur, 'uW3'), wts[3] / sum);
+    this._drawQuad(this.progBlur);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  };
+  WaveExact.prototype._blurPage = function (page) {
+    this._blurPass(this.texSharp[page], this.fboTemp, this.bw, this.bh, 1, 0, 7);
+    this._blurPass(this.texTemp, this.fboNear[page], this.bw, this.bh, 0, 1, 7);
+    this._blurPass(this.texSharp[page], this.fboTemp, this.bw, this.bh, 1, 0, M.BLUR);
+    this._blurPass(this.texTemp, this.fboFar[page], this.bw, this.bh, 0, 1, M.BLUR);
+  };
+
+  WaveExact.prototype._drawPlain = function (tex, alpha) {
+    var gl = this.gl;
+    gl.useProgram(this.progPlain);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this._loc(this.progPlain, 'uTex'), 0);
+    gl.uniform1f(this._loc(this.progPlain, 'uAlpha'), alpha);
+    this._drawQuad(this.progPlain);
+  };
+  WaveExact.prototype._common = function (p) {
+    var gl = this.gl;
+    gl.uniform1f(this._loc(p, 'uViewHpx'), this.surfH);
+    gl.uniform1f(this._loc(p, 'uPixRatio'), this.pixRatio);
+    gl.uniform2f(this._loc(p, 'uSize'), LW, this.LH);
+  };
+  WaveExact.prototype._frontUniforms = function (p, f) {
+    var gl = this.gl;
+    gl.uniform4f(this._loc(p, 'uFront'), f.ox, f.oy, f.spine, f.radius);
+    gl.uniform4f(this._loc(p, 'uShape'), f.squash, f.time, f.swell, f.tilt);
+  };
+  WaveExact.prototype._drawLens = function (sharp, near, far, f, side) {
+    var gl = this.gl, p = this.progLens;
+    gl.useProgram(p);
+    this._common(p);
+    this._frontUniforms(p, f);
+    gl.uniform4f(this._loc(p, 'uMotion'), f.energy, f.gravity, 0, f.hold);
+    gl.uniform4f(this._loc(p, 'uLens'), M.AMPLITUDE, M.LENS_WIDTH, M.ABERRATION, side);
+    gl.uniform4f(this._loc(p, 'uBlur'), M.BLUR, M.BLUR_AHEAD, M.BLUR_BEHIND, f.launched ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sharp);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, near);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, far);
+    gl.uniform1i(this._loc(p, 'uSharp'), 0);
+    gl.uniform1i(this._loc(p, 'uNear'), 1);
+    gl.uniform1i(this._loc(p, 'uFar'), 2);
+    this._drawQuad(p);
+    gl.activeTexture(gl.TEXTURE0);
+  };
+  WaveExact.prototype._drawBand = function (f) {
+    var gl = this.gl, p = this.progBand;
+    gl.useProgram(p);
+    this._common(p);
+    this._frontUniforms(p, f);
+    gl.uniform4f(this._loc(p, 'uGlow'), f.glow, f.rim, f.clearRadius, f.hairClearRadius);
+    gl.uniform4f(this._loc(p, 'uKind'), 0, f.hold, M.LEAD, M.TAIL);
+    gl.uniform4f(this._loc(p, 'uRimA'), M.STRENGTH, M.RIM_WIDTH, M.RIM_SOFTNESS, M.CORNER_RADIUS);
+    gl.uniform4f(this._loc(p, 'uRimB'), M.RIM_UNEVENNESS, M.RIM_PULSE, M.HAIRLINE_WIDTH, M.HAIRLINE_OPACITY);
+    gl.uniform4f(this._loc(p, 'uRimC'), M.HAIRLINE_WHITE, 7, 0, 0);
+    var base = 0;
+    for (var k = 0; k < 10; k++) {
+      var name = k < 8 ? ('uP' + k) : (k === 8 ? 'uAhead' : 'uBehind');
+      gl.uniform4f(this._loc(p, name), this.palette[base], this.palette[base + 1], this.palette[base + 2], this.palette[base + 3]);
+      base += 4;
+    }
+    rimLumps(this.lumps, f.time, LW, this.LH, M.CORNER_RADIUS, M.RIM_PULSE);
+    for (var j = 0; j < M.RIM_COUNT; j++) {
+      gl.uniform4f(this._loc(p, 'uL' + j), this.lumps[j * 3], this.lumps[j * 3 + 1], this.lumps[j * 3 + 2], 0);
+    }
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this._drawQuad(p);
+    gl.disable(gl.BLEND);
+  };
+  WaveExact.prototype._drawDots = function (f) {
+    var gl = this.gl;
+    var pts = [];
+    for (var i = 0; i < this.particles.length; i++) {
+      var pt = this.particles[i];
+      var op = particleOpacity(pt, f);
+      if (op <= 0.003) continue;
+      var xy = particlePoint(pt, f, this.srcRect);
+      pts.push(xy[0], xy[1], pt.size, op);
+    }
+    var n = pts.length / 4;
+    if (n === 0) return;
+    var p = this.progDots;
+    gl.useProgram(p);
+    gl.uniform2f(this._loc(p, 'uRes'), this.surfW, this.surfH);
+    gl.uniform1f(this._loc(p, 'uPR'), this.pixRatio);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.dotBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.STREAM_DRAW);
+    var ap = gl.getAttribLocation(p, 'aPos'), as = gl.getAttribLocation(p, 'aSize'), aa = gl.getAttribLocation(p, 'aAlpha');
+    gl.enableVertexAttribArray(ap); gl.enableVertexAttribArray(as); gl.enableVertexAttribArray(aa);
+    gl.vertexAttribPointer(ap, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(as, 1, gl.FLOAT, false, 16, 8);
+    gl.vertexAttribPointer(aa, 1, gl.FLOAT, false, 16, 12);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.POINTS, 0, n);
+    gl.disable(gl.BLEND);
+    gl.disableVertexAttribArray(ap); gl.disableVertexAttribArray(as); gl.disableVertexAttribArray(aa);
+  };
+
+  WaveExact.prototype._frame = function (nowMs) {
+    var gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.surfW, this.surfH);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    var p = 0;
+    var active = this.waveActive;
+    if (active) {
+      var el = (nowMs - this.waveStartMs) / 1000;
+      var dur = this.waveSign > 0 ? forwardDuration() : reverseDuration();
+      p = this.waveStartP + this.waveSign * el / dur;
+      if (this.waveSign > 0 && p >= 1) { p = 1; this.waveActive = false; this.mode = 1; active = false; }
+      else if (this.waveSign < 0 && p <= 0) { p = 0; this.waveActive = false; this.mode = 0; active = false; }
+    }
+    if (!active) { this._drawPlain(this.texSharp[this.mode], 1); return; }
+    var f = waveFront(p, this.srcRect, LW, this.LH);
+    var contentTex = this.texSharp[0], revealedTex = this.texSharp[1];
+    if (!f.launched) {
+      this._drawPlain(contentTex, 1);
+    } else {
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this._drawLens(revealedTex, this.texNear[1], this.texFar[1], f, -1);
+      if (!f.hasCleared) this._drawLens(contentTex, this.texNear[0], this.texFar[0], f, 1);
+      gl.disable(gl.BLEND);
+    }
+    this._drawBand(f);
+    this._drawDots(f);
+  };
+
+  /** 演示的点击规则：点击底部 120 逻辑像素以内即切换（与 onTap 相同） */
+  WaveExact.prototype.tapAt = function (yDeviceRatio) {
+    var ly = yDeviceRatio * this.LH;
+    if (ly >= this.LH - 120) this.toggleMode();
+  };
+  WaveExact.prototype.toggleMode = function () {
+    var now = performance.now();
+    var curP;
+    if (!this.waveActive) {
+      curP = this.mode === 0 ? 0 : 1;
+      this.waveSign = this.mode === 0 ? 1 : -1;
+    } else {
+      var el = (now - this.waveStartMs) / 1000;
+      curP = this.waveStartP + this.waveSign * el / reverseDuration();
+      curP = Math.max(0, Math.min(1, curP));
+      this.waveSign = -this.waveSign;
+    }
+    this.waveStartP = curP;
+    this.waveStartMs = now;
+    this.waveActive = true;
+  };
+  WaveExact.prototype.isWaving = function () { return this.waveActive; };
+  WaveExact.prototype.endedRevealed = function () { return this.mode === 1; };
+
+  global.WaveExact = WaveExact;
+  global.WaveExactMath = { M: M, waveFront: waveFront, duration: duration, forwardDuration: forwardDuration, reverseDuration: reverseDuration, buildPalette: buildPalette };
+})(typeof window !== 'undefined' ? window : this);
+
+</script>
+<script>
+/* 演示 APK 的两个页面（逐项照搬 MainActivity.java 的 paintWork / paintTavern / paintModePill）
+ * 逻辑尺寸：宽 412、高 916，像素倍率 S = 2，所以画布为 824 × 1832。
+ */
+(function (global) {
+  'use strict';
+  var S = 2, LW = 412, LH = 916;
+
+  function argb(c) {
+    var a = ((c >>> 24) & 255) / 255, r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(4) + ')';
+  }
+  function font(px, weight) {
+    return (weight || 400) + ' ' + px + 'px "Noto Sans CJK SC","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif';
+  }
+  function rr(g, x, y, w, h, r) {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+
+  // 底部「≡ 切换」胶囊（paintModePill）：srcRect = (20, LH-92, LW-40, 58)
+  function paintModePill(g, dark) {
+    var x = 20 * S, y = (LH - 92) * S, pw = (LW - 40) * S, ph = 58 * S;
+    g.fillStyle = argb(dark ? 0xB3241A12 : 0xE6FFFFFF);
+    rr(g, x, y, pw, ph, ph / 2); g.fill();
+    g.lineWidth = 1.5 * S;
+    g.strokeStyle = argb(dark ? 0x66FFC878 : 0x336750A4);
+    rr(g, x, y, pw, ph, ph / 2); g.stroke();
+    g.fillStyle = argb(dark ? 0xFFFFC878 : 0xFF6750A4);
+    g.font = font(16 * S, 500);
+    var label = '≡ 切换';
+    var tw = g.measureText(label).width;
+    g.fillText(label, x + (pw - tw) / 2, y + ph / 2 + 6 * S);
+  }
+
+  // 工作区（paintWork）
+  function paintWork(cv) {
+    var w = cv.width, h = cv.height, g = cv.getContext('2d');
+    g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+    g.fillStyle = argb(0xFFF6F4EF); g.fillRect(0, 0, w, h);
+    g.fillStyle = argb(0xFF6750A4); g.fillRect(0, 0, w, 56 * S);
+    g.fillStyle = argb(0xFFFFFFFF); g.font = font(20 * S, 500);
+    g.fillText('工作区 · DeepSeek Harness', 16 * S, 36 * S);
+    var texts = [
+      '你好！这是波浪切换动画的 demo。',
+      '点下面的「模式」按钮切到酒馆看看 ✨',
+      '这道扭曲波来自 Libraries.dev，着色器是原文件哦。',
+      '快看！色彩边缘会贴着屏幕慢慢淡出。'
+    ];
+    var bubbleBg = [0xFFE8E2F4, 0xFF6750A4, 0xFFE8E2F4, 0xFF6750A4];
+    var bubbleFg = [0xFF1B1B1F, 0xFFFFFFFF, 0xFF1B1B1F, 0xFFFFFFFF];
+    var y = 80 * S;
+    for (var i = 0; i < texts.length; i++) {
+      var mine = (i % 2) === 1;
+      g.font = font(15 * S, 400);
+      var tw = g.measureText(texts[i]).width + 32 * S;
+      var bw2 = Math.min(tw, w - 96 * S);
+      var left = mine ? w - 16 * S - bw2 : 16 * S;
+      g.fillStyle = argb(bubbleBg[i]);
+      rr(g, left, y, bw2, 44 * S, 14 * S); g.fill();
+      g.fillStyle = argb(bubbleFg[i]);
+      g.fillText(texts[i], left + 16 * S, y + 28 * S);
+      y += 58 * S;
+    }
+    var inputY = (LH - 160) * S;
+    g.fillStyle = argb(0xFFFFFFFF);
+    rr(g, 16 * S, inputY, (w - 76 * S) - 16 * S, 48 * S, 24 * S); g.fill();
+    g.fillStyle = argb(0xFF938F99); g.font = font(15 * S, 400);
+    g.fillText('给 AI 发消息…', 32 * S, inputY + 30 * S);
+    g.fillStyle = argb(0xFF6750A4);
+    g.beginPath(); g.arc(w - 48 * S, inputY + 24 * S, 22 * S, 0, Math.PI * 2); g.fill();
+    g.fillStyle = argb(0xFFFFFFFF); g.font = font(20 * S, 700);
+    g.fillText('➤', w - 56 * S, inputY + 31 * S);
+    paintModePill(g, false);
+  }
+
+  // 酒馆（paintTavern）
+  function paintTavern(cv) {
+    var w = cv.width, h = cv.height, g = cv.getContext('2d');
+    g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+    var lg = g.createLinearGradient(0, 0, 0, h);
+    lg.addColorStop(0, argb(0xFF221812)); lg.addColorStop(1, argb(0xFF120D09));
+    g.fillStyle = lg; g.fillRect(0, 0, w, h);
+    var rg = g.createRadialGradient(w * 0.7, h * 0.25, 0, w * 0.7, h * 0.25, w * 0.9);
+    rg.addColorStop(0, argb(0x33FFB35A)); rg.addColorStop(1, argb(0x00000000));
+    g.fillStyle = rg; g.fillRect(0, 0, w, h);
+    g.fillStyle = argb(0xFFFFC878); g.font = font(34 * S, 500);
+    g.fillText('🍻 酒馆', 20 * S, 64 * S);
+    g.fillStyle = argb(0xFFB99B72); g.font = font(14 * S, 400);
+    g.fillText('跑团 · 角色扮演 · SillyTavern', 20 * S, 88 * S);
+    var titles = ['龙的酒馆密闻', '雾港夜航', '雪落山庄'];
+    var descs = ['酒保擦着杯子：今晚的客人有点不一样……', '汽笛响了三声，你说：这趟船我去定了。', '炉火噼啪作响，门外的脚印很快被盖住。'];
+    var grads = [[0xFF4A2C18, 0xFF8A4B22], [0xFF1C2C3C, 0xFF2E5A7A], [0xFF2A2330, 0xFF5A4A7A]];
+    var y = 112 * S;
+    for (var i = 0; i < 3; i++) {
+      var gg = g.createLinearGradient(0, y, w, y + 92 * S);
+      gg.addColorStop(0, argb(grads[i][0])); gg.addColorStop(1, argb(grads[i][1]));
+      g.fillStyle = gg;
+      rr(g, 16 * S, y, (w - 16 * S) - 16 * S, 92 * S, 16 * S); g.fill();
+      g.fillStyle = argb(0xFFF5E6D0); g.font = font(17 * S, 500);
+      g.fillText(titles[i], 32 * S, y + 34 * S);
+      g.fillStyle = argb(0xFFC9B295); g.font = font(13 * S, 400);
+      g.fillText(descs[i], 32 * S, y + 62 * S);
+      y += 106 * S;
+    }
+    g.fillStyle = argb(0xFF8A7358); g.font = font(12 * S, 400);
+    g.fillText('从「工作区」切换过来的那一道波，就是本 demo 的主角', 16 * S, (LH - 170) * S);
+    paintModePill(g, true);
+  }
+
+  global.ApkPages = { paintWork: paintWork, paintTavern: paintTavern, S: S, LW: LW, LH: LH };
+})(typeof window !== 'undefined' ? window : this);
+
+</script>
+<script>
+/* 演示：与安卓演示 APK 相同的页面、相同的点击规则（点底部即切换），动画由 WaveExact 逐行移植而来 */
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var hint = document.getElementById('hint');
+  var btn = document.getElementById('go');
+  var W = 412 * 2, H = 916 * 2;                 // 824 × 1832（pixRatio 2）
+  canvas.width = W; canvas.height = H;
+  var work = document.createElement('canvas'), tavern = document.createElement('canvas');
+  work.width = tavern.width = W; work.height = tavern.height = H;
+  ApkPages.paintWork(work);
+  ApkPages.paintTavern(tavern);
+  var ww;
+  try {
+    ww = new WaveExact(canvas, work, tavern);
+  } catch (e) {
+    hint.textContent = '无法启动：' + e.message;
+    return;
+  }
+  canvas.addEventListener('click', function (ev) {
+    var r = canvas.getBoundingClientRect();
+    ww.tapAt((ev.clientY - r.top) / r.height);
+  });
+  btn.addEventListener('click', function () { ww.toggleMode(); });
+  function label() {
+    if (ww.isWaving()) hint.textContent = ww.waveSign > 0 ? '前进中（底部点击可反向）' : '返回中';
+    else hint.textContent = ww.endedRevealed() ? '当前：酒馆（点底部「切换」返回）' : '当前：工作区（点底部「切换」）';
+    requestAnimationFrame(label);
+  }
+  requestAnimationFrame(label);
+})();
+
+</script>
+</body>
+</html>
